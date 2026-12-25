@@ -95,13 +95,13 @@ detect_os() {
 OS=$(detect_os /etc/os-release)
 install_dependencies() {
   local package_manager
-  local -a rpm_packages=(ca-certificates wget unzip xz jq vim-common openssl tar)
+  local -a rpm_packages=(ca-certificates wget unzip xz jq vim-common openssl tar python3 iputils)
 
   green "检测到系统: $OS，安装依赖..."
   case "$OS" in
     ubuntu|debian)
       apt-get update
-      DEBIAN_FRONTEND=noninteractive apt-get install -y curl wget unzip xz-utils jq xxd openssl tar >/dev/null 2>&1
+      DEBIAN_FRONTEND=noninteractive apt-get install -y curl wget unzip xz-utils jq xxd openssl tar python3 iputils-ping >/dev/null 2>&1
       ;;
     centos|rhel|rocky|almalinux|ol)
       if command -v dnf >/dev/null 2>&1; then
@@ -127,7 +127,7 @@ install_dependencies() {
       ;;
     alpine)
       apk update
-      apk add --no-cache curl wget unzip xz jq vim bash openssl tar openrc
+      apk add --no-cache curl wget unzip xz jq vim bash openssl tar openrc python3 iputils
       ;;
     *)
       red "不支持的系统: $OS"
@@ -514,7 +514,9 @@ probe_reality_domain() {
   fi
 
   yellow "探测 Reality 域名: $domain"
-  if ! output=$("$xray_bin" tls ping "$domain" 2>&1); then
+  local -a args=()
+  if [ -n "${3:-}" ]; then args=(-ip "$3"); fi
+  if ! output=$(timeout 12 "$xray_bin" tls ping "${args[@]}" "$domain" 2>&1); then
     yellow "跳过 $domain，Xray 探测命令执行失败: $output"
     return 1
   fi
@@ -546,34 +548,107 @@ probe_reality_domain() {
   return 1
 }
 
+rank_reality_domains() {
+  LC_ALL=C timeout 45 python3 - "$@" <<'PY'
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from statistics import median
+
+
+def icmp(ip):
+    try:
+        result = subprocess.run(["ping", "-n", "-c", "3", "-i", "0.3", "-W", "1", ip],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+        return [float(t) for t in re.findall(rb"time[=<]([0-9.]+)", result.stdout)]
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+def samples(family, addr, udp=False):
+    times = []
+    for _ in range(3):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as sock:
+                sock.settimeout(1.5)
+                start = time.monotonic()
+                sock.connect(addr)
+                if udp:
+                    # QUIC reserved version: require a Version Negotiation reply with swapped IDs.
+                    dst, src = os.urandom(8), os.urandom(8)
+                    packet = b"\xc0\x0a\x0a\x0a\x0a\x08" + dst + b"\x08" + src
+                    start = time.monotonic()
+                    sock.send(packet.ljust(1200, b"\0"))
+                    reply = sock.recv(2048)
+                    if (len(reply) < 27 or (len(reply)-23) % 4 or not reply[0] & 128
+                            or reply[1:23] != bytes(4) + b"\x08" + src + b"\x08" + dst):
+                        continue
+                times.append((time.monotonic() - start) * 1000)
+        except OSError:
+            continue
+    return times
+
+
+def measure(domain):
+    try:
+        addresses = socket.getaddrinfo(domain, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    tried = set()
+    for family, _, _, _, addr in addresses:
+        if family in tried:
+            continue
+        tried.add(family)
+        ip = addr[0]
+        with ThreadPoolExecutor(2) as pool:
+            ping = pool.submit(icmp, ip)
+            quic = pool.submit(samples, family, addr, True)
+            tcp = samples(family, addr)
+        groups = [tcp, ping.result(), quic.result()]
+        values = [median(g) if len(g) >= 2 else None for g in groups]
+        labels = ["{:.2f}ms".format(v) if v is not None else "-" for v in values]
+        print("{} [{}] TCP / ICMP / UDP: {}".format(domain, ip, " / ".join(labels)), file=sys.stderr)
+        if values[0] is not None:
+            valid = [(w, v) for w, v in zip((8, 1, 1), values) if v is not None]
+            score = sum(w*v for w, v in valid) / sum(w for w, v in valid)
+            return score, domain, ip
+    return None
+
+
+with ThreadPoolExecutor(6) as pool:
+    results = filter(None, pool.map(measure, sys.argv[1:]))
+    for score, domain, ip in sorted(results, key=lambda row: row[0]):
+        print(domain, ip, "{:.2f}".format(score))
+PY
+}
+
 select_reality_domain() {
   local xray_bin="$1"
   local country="$2"
-  local domain seen
-
-  seen=" "
-  while IFS= read -r domain; do
-    [ -z "$domain" ] && continue
-    case "$seen" in
-      *" $domain "*) continue ;;
-    esac
-    seen="$seen$domain "
-
-    if [ "$domain" = "$REALITY_LAST_RESORT_DOMAIN" ]; then
-      yellow "CDN 候选均不可用，开始测试微软最后兜底域名。"
-    fi
-
-    if probe_reality_domain "$xray_bin" "$domain"; then
+  local domain ip score ranked
+  local -a domains
+  mapfile -t domains < <({ get_reality_candidates "$country"; get_global_reality_candidates; } | awk 'NF && !seen[$0]++')
+  yellow "并发测量 CDN 延迟，每项 3 次，显示中位数（- 表示有效样本不足）"
+  if ! ranked=$(rank_reality_domains "${domains[@]}"); then
+    red "延迟探测失败或超时，请检查 Python 3 和网络连接。"
+    return 1
+  fi
+  while read -r domain ip score; do
+    [ -n "$domain" ] || continue
+    if probe_reality_domain "$xray_bin" "$domain" "$ip"; then
       SNI="$domain"
+      green "综合延迟评分: ${score} ms ($ip)"
       return 0
     fi
-  done <<EOF
-$(get_reality_candidates "$country")
-$(get_global_reality_candidates)
-$REALITY_LAST_RESORT_DOMAIN
-EOF
+  done <<< "$ranked"
 
-  return 1
+  yellow "CDN 候选均不可用，开始测试微软最后兜底域名。"
+  probe_reality_domain "$xray_bin" "$REALITY_LAST_RESORT_DOMAIN" || return 1
+  SNI="$REALITY_LAST_RESORT_DOMAIN"
 }
 
 choose_reality_domain() {
